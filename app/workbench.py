@@ -1198,29 +1198,6 @@ def make_workbench_handler(
             <form class="panel" method="post" action="/import" enctype="multipart/form-data"><input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}"><input type="hidden" name="action" value="preview"><label>Latest transcript (PDF)</label><input type="file" name="file" accept="application/pdf,.pdf" required><button>Upload and fill my profile</button></form>'''
             self._render("Upload transcript", body, session)
 
-        @staticmethod
-        def _render_preview(review: dict, session: dict) -> str:
-            rows = []
-            for item in review.get("attempt_candidates", []):
-                idx = item["index"]
-                selected = " checked" if item.get("selected") else ""
-                mapping = item.get("course_id") or f"Not in the course list yet · {item.get('canonical_course_code')}"
-                allow_unknown = f'<label><input style="width:auto" type="checkbox" name="unknown_{idx}" value="1"> Keep this course in my history anyway</label>' if not item.get("course_id") else ""
-                rows.append(f'''<tr><td><input style="width:auto" type="checkbox" name="selected_{idx}" value="1"{selected}></td>
-                <td>{_esc(mapping)}{allow_unknown}</td><td>{_esc(item.get('course_title'))}</td>
-                <td><input name="grade_{idx}" value="{_esc(item.get('grade'))}" aria-label="Grade"></td>
-                <td><input name="units_{idx}" value="{_esc(item.get('units'))}" aria-label="Units"></td>
-                <td><input name="term_{idx}" value="{_esc(item.get('term'))}" aria-label="Term"></td>
-                <td>{_status_select(f'status_{idx}', None)}</td></tr>''')
-            if not rows:
-                table = '<div class="empty">No course attempts were recognized. You can enter history manually on your profile.</div>'
-            else:
-                table = f'''<form method="post" action="/import" class="panel"><input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}"><input type="hidden" name="action" value="confirm">
-                <p class="muted">Extracted grades do not determine pass or fail. Choose a status for every selected row and check the grade, units, and term.</p>
-                <table><thead><tr><th>Add</th><th>Course</th><th>Title</th><th>Grade</th><th>Units</th><th>Academic term</th><th>Result</th></tr></thead><tbody>{''.join(rows)}</tbody></table><button>Add selected courses to my history</button></form>'''
-            issues = "".join(f'<li>{_esc(item.get("message"))}</li>' for item in review.get("issues", []))
-            return f'<section class="panel"><h2>Transcript details: {_esc(review.get("filename"))}</h2>{table}<ul>{issues}</ul></section>'
-
         def _multipart(self) -> tuple[dict[str, str], bytes | None, str | None]:
             raw = self._read_body(MAX_MULTIPART_BYTES)
             content_type = self.headers.get("Content-Type", "")

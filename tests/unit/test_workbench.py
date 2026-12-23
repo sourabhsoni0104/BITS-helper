@@ -123,6 +123,19 @@ class WorkbenchHTTPTests(unittest.TestCase):
                 page = first.open(self.base + "/").read().decode()
                 self.assertIn('action="/logout"', page)
 
+    def test_courses_page_is_open_and_explains_an_empty_library(self):
+        with self.client().open(self.base + "/courses?q=%3Cscript%3E") as response:
+            page = response.read().decode()
+        self.assertIn("The document library has no course handouts yet.", page)
+        self.assertNotIn("%3Cscript", page)
+
+    def test_profile_can_be_filled_in_without_a_transcript(self):
+        guest = self.client()
+        page = guest.open(Request(self.base + "/guest", data=b"", method="POST")).read().decode()
+        self.assertIn('href="/?manual=1"', page)
+        page = guest.open(self.base + "/?manual=1").read().decode()
+        self.assertIn('name="admission_year"', page)
+
     def test_missing_chat_corpus_is_logged_and_keeps_question(self):
         self.handler.close_resources()
         with patch("app.workbench.GroqClient.from_environment", return_value=object()):

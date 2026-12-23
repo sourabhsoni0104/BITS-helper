@@ -18,12 +18,25 @@ from email.parser import BytesParser
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
+
+from app.style import CSS, FONT_FILE, FONT_PATH
 
 from recommender.ingestion.corpus import CorpusError, get_document, get_document_page
 from recommender.ingestion.snapshots import SnapshotError, load_snapshot
 from recommender.models import AttemptStatus, CourseAttempt, StudentProfile
 from recommender.services.academic_agent import AcademicAgent
+from recommender.services.course_catalog import (
+    FILTERS,
+    KINDS,
+    ORDERS,
+    CatalogCourse,
+    kind_of,
+    load_catalog,
+    marks_by_kind,
+    search_catalog,
+)
+from recommender.services.document_answers import answer_question
 from recommender.services.document_chat_agent import DocumentChatAgent
 from recommender.services.groq_client import GroqClient
 from recommender.services.marksheet_import import (
@@ -44,6 +57,15 @@ MAX_FORM_BYTES = 64 * 1024
 MAX_MULTIPART_BYTES = 10 * 1024 * 1024 + 64 * 1024
 PREVIEW_TTL_SECONDS = 20 * 60
 GUEST_SESSION_SECONDS = 2 * 60 * 60
+COURSES_PER_PAGE = 40
+KIND_LABELS = {**{key: label for key, label, _ in KINDS}, "other": "Attendance and other"}
+STARTER_QUESTIONS = (
+    "What is the makeup policy for the midsem?",
+    "Who teaches CS F372 and what does it cover?",
+    "How many units can I take in one semester?",
+    "What are the rules for repeating a course?",
+)
+NAV = (("/courses", "Courses"), ("/documents", "Ask"), ("/recommend", "Recommendations"), ("/", "Profile"), ("/history", "History"))
 LOGGER = logging.getLogger(__name__)
 
 
@@ -117,21 +139,6 @@ BRANCH_CODE_TO_PROGRAMME = {
     "B7": "MSC-SEMICONDUCTOR",
 }
 CAMPUS_CODE_TO_CAMPUS = {"P": "Pilani", "G": "Goa", "H": "Hyderabad", "D": "Dubai"}
-CSS = """
-:root{font-family:Inter,ui-sans-serif,system-ui,sans-serif;color:#17212b;background:#f3f6f7}
-*{box-sizing:border-box}body{margin:0}.shell{max-width:1100px;margin:auto;padding:28px 18px 60px}
-nav{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:30px}nav a,.link{color:#086b58;text-decoration:none;font-weight:700}nav form{margin-left:auto}
-h1{font-size:2.1rem;letter-spacing:-.04em;margin:.25rem 0 1rem}.lede,.muted{color:#52616d;line-height:1.55}
-.panel,.card{background:white;border:1px solid #dce4e7;border-radius:14px;padding:18px;margin:14px 0;box-shadow:0 6px 20px #142c3a0a}
-label{display:block;font-weight:700;font-size:.86rem;margin:12px 0 5px}input,select,textarea{font:inherit;border:1px solid #b9c6cb;border-radius:8px;padding:9px;width:100%;background:#fff}textarea{min-height:110px}
-button{font:inherit;font-weight:750;background:#08705a;color:white;border:0;border-radius:8px;padding:10px 15px;margin-top:14px;cursor:pointer}.secondary{background:#e7eff0;color:#17483f}
-.error{background:#fff0ed;color:#8a261d;padding:12px;border-radius:8px}.ok{background:#e4f6ef;color:#175a43;padding:12px;border-radius:8px}.empty{border:1px dashed #b9c6cb;border-radius:10px;padding:18px;color:#52616d}
-table{border-collapse:collapse;width:100%;display:block;overflow-x:auto}th,td{text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid #e4eaec;min-width:95px}th{font-size:.8rem;color:#52616d}td input,td select{min-width:90px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f7f8;padding:14px;border-radius:8px}.pill{display:inline-block;border-radius:30px;background:#e8f3f1;color:#145748;padding:4px 9px;font-size:.8rem}
-@media(max-width:650px){.shell{padding:18px 12px}.panel{padding:14px}}
-"""
-
-
 def _esc(value: object) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
@@ -169,22 +176,60 @@ document.addEventListener('keydown', function (event) {
     event.preventDefault();
     if (!event.repeat) field.form.requestSubmit();
 });
+document.addEventListener('submit', function (event) {
+    const button = event.submitter;
+    if (!button || !button.dataset.busy) return;
+    button.setAttribute('aria-busy', 'true');
+    button.textContent = button.dataset.busy;
+    setTimeout(function () { button.disabled = true; });
+});
+window.addEventListener('pageshow', function (event) { if (event.persisted) location.reload(); });
 </script>
 """
 
 
-def _page(title: str, body: str, session: dict | None = None, *, csrf_token: str = "") -> bytes:
+def _page(title: str, body: str, session: dict | None = None, *, csrf_token: str = "", path: str = "") -> bytes:
+    def link(href: str, label: str) -> str:
+        current = ' aria-current="page"' if href == path else ""
+        return f'<a href="{href}"{current}>{label}</a>'
+
+    account = ""
     if session:
-        links = '<a href="/">Profile</a><a href="/recommend">Recommendations</a><a href="/history">History</a><a href="/import">Upload transcript</a><a href="/documents">Chat</a>'
+        links = "".join(link(href, label) for href, label in NAV)
         if session.get("is_guest"):
-            links += '<a href="/login">Switch to saved account</a>'
+            account = link("/login", "Switch to saved account")
         signout_label = "Forget this session" if session.get("is_guest") else "Sign out"
-        nav = f"""<nav><a href="/" style="font-size:1.15rem">BITSbuddy</a>{links}
-        <form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{_esc(csrf_token or _session_csrf(session))}"><button class="secondary">{signout_label}</button></form></nav>"""
+        account = f'''<div class="account">{account}<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{_esc(csrf_token or _session_csrf(session))}"><button>{signout_label}</button></form></div>'''
     else:
-        nav = '<nav><a href="/" style="font-size:1.15rem">BITSbuddy</a></nav>'
-    text = f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{_esc(title)}</title><style>{CSS}</style></head><body><main class="shell">{nav}{body}</main>{FORM_SCRIPT}</body></html>'
+        links = link("/courses", "Courses") + link("/login", "Sign in")
+    header = f'<header class="top"><div class="wrap"><a class="home" href="/">BITSbuddy</a><nav aria-label="Main">{links}</nav>{account}</div></header>'
+    content = body if body.lstrip().startswith("<div class=\"start\"") else f'<div class="wrap">{body}</div>'
+    text = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{_esc(title)} | BITSbuddy</title><style>{CSS}</style></head><body>{header}<main>{content}</main>{FORM_SCRIPT}</body></html>'
     return text.encode("utf-8")
+
+
+def _source_name(file_name: object) -> str:
+    """Downloaded handouts are named CODE_component_uuid.pdf. Show the course instead."""
+    name = str(file_name or "")
+    match = re.match(r"([A-Z]{2,5})_([A-Z]\d{3}[A-Z]?)_.*[0-9a-f]{8}-[0-9a-f]{4}-", name)
+    return f"{match[1]} {match[2]} handout" if match else name
+
+
+def _marks_bar(course: CatalogCourse, *, words: bool = False) -> str:
+    """The 100 marks of a course as one strip, exams first."""
+    order = ["compre", "midsem", "quiz", "lab", "project", "other"]
+    totals = marks_by_kind(course)
+    parts = [(key, totals[key]) for key in order if totals.get(key)]
+    spoken = ", ".join(f"{KIND_LABELS[key]} {weight:g}" for key, weight in parts)
+    cells = "".join(
+        f'<span class="k-{key}" style="flex:{weight:g}" title="{_esc(KIND_LABELS[key])}: {weight:g}">{f"{KIND_LABELS[key].split()[0]} " if words and weight >= 20 else ""}{f"{weight:g}" if weight >= 5 else ""}</span>'
+        for key, weight in parts
+    )
+    return f'<div class="marks" role="img" aria-label="{_esc(spoken)}">{cells}</div>'
+
+
+def _marks_key() -> str:
+    return '<ul class="key">' + "".join(f'<li><i class="k-{key}"></i>{_esc(label)}</li>' for key, label in KIND_LABELS.items()) + "</ul>"
 
 
 def _field(label: str, name: str, value: object = "", kind: str = "text", required: bool = False) -> str:
@@ -588,7 +633,8 @@ def make_workbench_handler(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "same-origin")
-            self.send_header("Cache-Control", "no-store")
+            if "Cache-Control" not in (extra or {}):
+                self.send_header("Cache-Control", "no-store")
             for key, value in (extra or {}).items():
                 if isinstance(value, (list, tuple)):
                     for item in value:
@@ -600,7 +646,7 @@ def make_workbench_handler(
 
         def _render(self, title: str, body: str, session: dict | None = None, status: int = 200) -> None:
             csrf_token = self._csrf_token_for_session(session) if session else ""
-            self._send(_page(title, body, session, csrf_token=csrf_token), status)
+            self._send(_page(title, body, session, csrf_token=csrf_token, path=urlparse(self.path).path), status)
 
         def _cookie_token(self) -> str | None:
             try:
@@ -681,20 +727,43 @@ def make_workbench_handler(
         def _login_form(error: str = "", guest_active: bool = False) -> str:
             alert = f'<p class="error">{_esc(error)}</p>' if error else ""
             guest_notice = '<p class="error">Signing in starts your saved account profile. For privacy, this guest profile is not copied and will be forgotten.</p>' if guest_active else ""
-            return f'''<h1>Sign in</h1><p class="lede">Your study profile and saved academic history are private to your account.</p>{alert}
-            {guest_notice}
-            <section class="panel"><form method="post" action="/login">{_field('Email','email','',required=True)}{_field('Password','password','',kind='password',required=True)}<button>Sign in</button></form></section>
-            <section class="panel"><h2>Use without an account</h2><p class="muted">Guest data stays only in this running app session and is deleted when you choose “Forget this session”, the session expires, or the server restarts.</p><form method="post" action="/guest"><button>Continue as guest</button></form></section>
-            <section class="panel"><h2>Create an optional account</h2><p class="muted">Use an account only if you want your profile saved for later visits.</p><form method="post" action="/register">{_field('Email','email','',required=True)}{_field('Password (at least 8 characters)','password','',kind='password',required=True)}<button class="secondary">Create account</button></form></section>'''
+            return f'''<h1>Sign in</h1>{alert}{guest_notice}
+            <p class="lede">You do not need an account. Use one only if you want your profile kept for later visits.</p>
+            <form method="post" action="/guest"><button>Continue as guest</button></form>
+            <p class="muted" style="margin-top:12px">Guest data stays in memory. It is deleted when you choose “Forget this session”, after two hours, or when the server restarts.</p>
+            <div class="split"><section class="panel"><h2>Use your account</h2><form method="post" action="/login">{_field('Email','email','',kind='email',required=True)}{_field('Password','password','',kind='password',required=True)}<button class="secondary">Sign in</button></form></section>
+            <section class="panel"><h2>Create an account</h2><form method="post" action="/register">{_field('Email','email','',kind='email',required=True).replace('"email"','"new-email"',2)}{_field('Password (at least 8 characters)','password','',kind='password',required=True).replace('"password"','"new-password"',2)}<button class="secondary">Create account</button></form></section></div>'''
+
+        @staticmethod
+        def _welcome() -> str:
+            try:
+                courses = {course.code: course for course in load_catalog(corpus_path) if course.components}
+            except (CorpusError, OSError):
+                courses = {}
+            shown = [courses[code] for code in ("HSS F343", "CE F331", "PHY F214") if code in courses] or list(courses.values())[:3]
+            strips = "".join(f'<div class="strip"><p>{_esc(course.code)} {_esc(course.title)}</p>{_marks_bar(course, words=True)}</div>' for course in shown)
+            return f'''<div class="start"><div class="wrap"><h1>See where the marks go before you pick a course.</h1>
+            <p class="lede">BITSbuddy reads the course handouts and regulations at BITS, so you can compare courses, ask questions with page references, and plan your next semester.</p>
+            <div class="actions"><a class="button" href="/courses">Browse courses</a><form method="post" action="/guest"><button>Continue as guest</button></form><a class="button" href="/login">Sign in</a></div>
+            {strips}</div></div>'''
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            if parsed.path == FONT_PATH:
+                self._send(FONT_FILE.read_bytes(), content_type="font/woff2", extra={"Cache-Control": "public, max-age=31536000"})
+                return
             session = self._session()
+            if parsed.path == "/courses":
+                self._courses_page(session, parse_qs(parsed.query))
+                return
             if parsed.path in {"/login", "/register"}:
                 self._render("Sign in", self._login_form(guest_active=bool(session and session.get("is_guest"))), session)
                 return
             if not session:
-                self._render("Sign in", self._login_form(), None)
+                if parsed.path == "/":
+                    self._render("Pick courses by how they are marked", self._welcome())
+                else:
+                    self._render("Sign in", self._login_form(), None)
                 return
             try:
                 query = parse_qs(parsed.query, keep_blank_values=True)
@@ -830,6 +899,53 @@ def make_workbench_handler(
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _courses_page(self, session: dict | None, query: dict[str, list[str]]) -> None:
+            text = query.get("q", [""])[0].strip()[:100]
+            chosen = tuple(key for key in query.get("only", []) if key in FILTERS)
+            level = query.get("level", [""])[0]
+            order = query.get("order", ["code"])[0]
+            page_text = query.get("page", ["1"])[0]
+            try:
+                catalog = load_catalog(corpus_path)
+            except (CorpusError, OSError):
+                self._render("Courses", '<h1>Courses</h1><div class="empty">The handouts have not been indexed yet. Run <code>bits-recommender build-corpus</code> and reload this page.</div>', session)
+                return
+            if not catalog:
+                self._render("Courses", '<h1>Courses</h1><div class="empty">The document library has no course handouts yet.</div>', session)
+                return
+            found = search_catalog(catalog, text, chosen, level, order)
+            pages = max(1, -(-len(found) // COURSES_PER_PAGE))
+            number = min(pages, max(1, int(page_text))) if page_text.isdecimal() and len(page_text) < 6 else 1
+            toggles = "".join(f'<label><input type="checkbox" name="only" value="{key}"{" checked" if key in chosen else ""}>{_esc(label)}</label>' for key, (label, _) in FILTERS.items())
+            rows = "".join(self._course_row(course, bool(session)) for course in found[(number - 1) * COURSES_PER_PAGE:number * COURSES_PER_PAGE])
+            def turn(target: int, label: str) -> str:
+                values = [("q", text), *(("only", key) for key in chosen), ("level", level), ("order", order), ("page", str(target))]
+                return f'<a class="button secondary" href="/courses?{_esc(urlencode(values))}">{label}</a>'
+            pager = f'<div class="pager">{turn(number - 1, "Previous") if number > 1 else ""}<span>Page {number} of {pages}</span>{turn(number + 1, "Next") if number < pages else ""}</div>' if pages > 1 else ""
+            body = f'''<h1>Courses by where the marks go</h1><p class="lede">Each strip is the 100 marks of one course, read from its handout.</p>
+            <form class="find" method="get" action="/courses"><div><label for="q">Code, title or instructor</label><input id="q" name="q" type="search" value="{_esc(text)}"></div>
+            <div>{_select('Level','level',(('First degree','First degree'),('Higher degree','Higher degree')),level,blank='All levels')}</div>
+            <div>{_select('Order by','order',tuple((key, label) for key, (label, _) in ORDERS.items()),order if order in ORDERS else 'code',blank=None)}</div>
+            <button>Show</button><fieldset class="toggles" aria-label="Only show courses with">{toggles}</fieldset></form>
+            {_marks_key()}<p><strong>{len(found)} of {len(catalog)} courses</strong></p>
+            {rows or '<div class="empty">No course matches all of that. Remove a filter or shorten the search.</div>'}{pager}
+            <p class="muted" style="margin-top:28px">“No midsem” and “No compre” list only courses whose table adds up to 100 without one. Handouts change, so check with the instructor before you register.</p>'''
+            self._render("Courses", body, session)
+
+        @staticmethod
+        def _course_row(course: CatalogCourse, signed_in: bool) -> str:
+            if course.components:
+                marks = _marks_bar(course)
+                listed = "<ul>" + "".join(f"<li>{_esc(name)}: {weight:g}</li>" for name, weight in course.components) + "</ul>"
+            else:
+                marks = '<p class="nomarks">' + ("The split could not be read safely. Open the table below." if course.table else "No evaluation table was found in the handout.") + "</p>"
+                listed = ""
+            page = f"?page={course.page}" if course.page else "?page=1"
+            source = f'<a href="/sources/{_esc(course.document_id)}{page}">Open this page of the handout</a>' if signed_in else '<a href="/login">Continue as guest to open the handout</a>'
+            table = f'<pre tabindex="0">{_esc(course.table)}</pre>' if course.table else ""
+            return f'''<article class="course"><div><h3><b>{_esc(course.code)}</b> {_esc(course.title)}</h3><p class="muted">{_esc(course.instructor or "Instructor not stated")}</p></div>{marks}
+            <details><summary>What the handout says</summary>{listed}{table}<p>{source}</p></details></article>'''
+
         def _profile_page(self, session: dict, query: dict[str, list[str]]) -> None:
             repository = profile_repository(session)
             profile = repository.get(session["profile_id"])
@@ -865,18 +981,20 @@ def make_workbench_handler(
             planning_ids = {value for value, _ in planning_terms}
             saved_target = profile.target_semester_id if profile else ""
             target_value = saved_target if saved_target in planning_ids else planning_terms[0][0]
-            details = f'''<section class="panel"><form method="post" action="/">
+            details = f'''<section class="panel"><h2>{'Check your details' if review or profile else 'Your details'}</h2><form method="post" action="/">
             <input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}"><input type="hidden" name="profile_version" value="{version}">
-            {_select('Campus','campus',CAMPUS_OPTIONS,campus_value,required=True,blank=None)}
-            {_field('Year you joined BITS','admission_year',admission_value,kind='number',required=True)}
-            {_select('Degree / programme','primary_programme',PROGRAMME_OPTIONS,primary,required=True)}
-            {_select('Second degree (only for dual-degree students)','secondary_programme',PROGRAMME_OPTIONS,secondary,blank='No second degree')}
-            {_field('Which semester are you currently in?','current_semester',current_semester_value,kind='number',required=True)}
-            {_select('Semester you are planning for','target_semester',planning_terms,target_value,required=True,blank=None)}
-            {_select('Minor (optional)','minor',MINOR_OPTIONS,profile.minor_id if profile and profile.minor_id else '',blank='No minor / not enrolled in one')}
+            <div class="fields"><div>{_select('Campus','campus',CAMPUS_OPTIONS,campus_value,required=True,blank=None)}</div>
+            <div>{_field('Year you joined BITS','admission_year',admission_value,kind='number',required=True)}</div>
+            <div>{_select('Degree / programme','primary_programme',PROGRAMME_OPTIONS,primary,required=True)}</div>
+            <div>{_select('Second degree (only for dual-degree students)','secondary_programme',PROGRAMME_OPTIONS,secondary,blank='No second degree')}</div>
+            <div>{_field('Which semester are you currently in?','current_semester',current_semester_value,kind='number',required=True)}</div>
+            <div>{_select('Semester you are planning for','target_semester',planning_terms,target_value,required=True,blank=None)}</div>
+            <div>{_select('Minor (optional)','minor',MINOR_OPTIONS,profile.minor_id if profile and profile.minor_id else '',blank='No minor / not enrolled in one')}</div></div>
             {_attempt_editor(profile, transcript_attempts, catalog, admission_number)}
             <button>Continue to course preferences</button></form></section>'''
-            body = f'<h1>Your study profile</h1>{transcript_upload}{details if review or profile else ""}'
+            manual = query.get("manual", [""])[0] == "1"
+            manual_link = '<p style="margin-top:26px">No transcript to hand? <a href="/?manual=1">Fill in your profile yourself</a></p>'
+            body = f'<h1>Your study profile</h1>{transcript_upload}{details if review or profile or manual else manual_link}'
             self._render("Your profile", body, session)
 
         def _recommend_page(self, session: dict, query: dict[str, list[str]]) -> None:
@@ -895,7 +1013,7 @@ def make_workbench_handler(
             body = f'''<h1>Course preferences</h1><p class="lede">Step 2 of 2 · Tell us what you want from your next courses.</p>{saved_notice}
             <form class="panel" method="post" action="/recommend"><input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}">
             {_textarea('What kind of courses are you looking for?','q',q,4)}
-            <button>Get recommendations</button></form>'''
+            <button data-busy="Checking courses…">Get recommendations</button></form>'''
             snapshot = active_snapshot()
             history_result = None
             if q and snapshot:
@@ -934,7 +1052,7 @@ def make_workbench_handler(
                 source_note = item.get("source_note") or ("Based on the supplied academic documents." if reference_count else "Course information is limited.")
                 matched = ", ".join(item.get("matched_topics", [])) or "Matches your academic requirements"
                 badge = item.get("badge", "Eligible")
-                cards.append(f'<article class="card"><span class="pill">{_esc(badge)}</span><h3>{_esc(item["course_code"])} — {_esc(item["title"])}</h3><p>{_esc(matched)}</p><p class="muted">{_esc(source_note)}</p></article>')
+                cards.append(f'<article class="card"><span class="pill">{_esc(badge)}</span><h3>{_esc(item["course_code"])} {_esc(item["title"])}</h3><p>{_esc(matched)}</p><p class="muted">{_esc(source_note)}</p></article>')
             if not cards:
                 reason = result.get("no_result_reason") or "No recommendations found for this request."
                 cards.append(f'<div class="empty">{_esc(reason)}</div>')
@@ -991,7 +1109,7 @@ def make_workbench_handler(
                 courses = []
                 for item in entry.get("recommendations", []):
                     reason = f'<br><span class="muted">{_esc(item.get("reason"))}</span>' if item.get("reason") else ""
-                    courses.append(f'<li><strong>{_esc(item.get("course_code"))} — {_esc(item.get("title"))}</strong>{reason}</li>')
+                    courses.append(f'<li><strong>{_esc(item.get("course_code"))} {_esc(item.get("title"))}</strong>{reason}</li>')
                 result = f'<ul>{"".join(courses)}</ul>' if courses else f'<p class="muted">{_esc(entry.get("no_result_reason") or "No recommendations were found.")}</p>'
                 rerun = f'''<form method="post" action="/recommend"><input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}"><input type="hidden" name="q" value="{_esc(entry.get('query'))}"><button class="secondary">Run again</button></form>'''
                 cards.append(f'<article class="panel"><p class="muted">{_esc(timestamp)}</p><h2>{_esc(entry.get("query"))}</h2>{result}{rerun}</article>')
@@ -1237,8 +1355,11 @@ def make_workbench_handler(
             if q:
                 try:
                     if document_chat_agent is None:
-                        raise RuntimeError("The chat service is not configured.")
-                    response = document_chat_agent.answer(q, history)
+                        found = answer_question(corpus_path, q)
+                        response = {"question": q, "quoted": True, "answer": "" if found["citations"] else "Nothing in the documents matches that closely. Try the words a handout would use.",
+                                    "citations": found["citations"]}
+                    else:
+                        response = document_chat_agent.answer(q, history)
                     history = [*history, response][-10:]
                     with chat_lock:
                         chat_threads[key] = history
@@ -1265,18 +1386,27 @@ def make_workbench_handler(
                     page = citation.get("page")
                     unit_key = citation.get("unit_key")
                     section = citation.get("section")
-                    label = f'{citation.get("file_name")} · page {page}' if page is not None else f'{citation.get("file_name")} · {section or unit_key or "source"}'
+                    name = _source_name(citation.get("file_name"))
+                    label = f'{name}, page {page}' if page is not None else f'{name}, {section or unit_key or "source"}'
                     suffix = f'?page={page}' if page is not None else (f'?unit={_esc(unit_key)}' if unit_key else f'?section={_esc(section)}' if section else '')
                     href = f'/sources/{_esc(citation["document_id"])}' + suffix
                     sources.append(f'<a class="link" href="{href}">[{_esc(",".join(grouped["numbers"]))}] {_esc(label)}</a>')
                 source_html = f'<p class="muted">Sources: {" · ".join(sources)}</p>' if sources else ""
-                conversation.append(f'<p><strong>You</strong><br>{_esc(item.get("question"))}</p><article class="card"><strong>BITSbuddy</strong><p>{answer_html}</p>{source_html}</article>')
+                if item.get("quoted") and item.get("citations"):
+                    quotes = []
+                    for citation in item["citations"]:
+                        excerpt = " ".join(str(citation.get("excerpt") or "").split())
+                        quotes.append(f'<blockquote>{_esc(excerpt[:420])}{"…" if len(excerpt) > 420 else ""} [{_esc(citation.get("number"))}]</blockquote>')
+                    answer_html = "These are the closest passages, word for word. They may not all answer your question.</p>" + "".join(quotes) + "<p>"
+                conversation.append(f'<article class="turn"><p class="ask">{_esc(item.get("question"))}</p><div class="reply"><p>{answer_html}</p>{source_html}</div></article>')
             error_html = f'<p class="error">{_esc(error)}</p>' if error else ""
-            empty = '<div class="empty">Ask about courses, regulations, handouts, timetables, or anything else.</div>' if not history else ""
-            form = f'''<form method="post" action="/documents" class="panel"><input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}">
-            {_textarea('Ask anything','q',q if error else '',3)}<button>Send</button></form>'''
-            clear = f'''<form method="post" action="/documents"><input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}"><input type="hidden" name="clear" value="1"><button class="secondary">Clear chat</button></form>''' if history else ""
-            self._render("Ask BITSbuddy", f'<h1>Ask BITSbuddy</h1>{form}{error_html}{empty}{"".join(conversation)}{clear}', session)
+            token_field = f'<input type="hidden" name="csrf_token" value="{_esc(self._csrf_token_for_session(session))}">'
+            starters = "".join(f'<button class="secondary" name="q" value="{_esc(question)}">{_esc(question)}</button>' for question in STARTER_QUESTIONS)
+            empty = f'<p class="lede">Ask about courses, regulations, handouts or timetables. Answers link to the page they came from.</p><form class="try" method="post" action="/documents">{token_field}{starters}</form>' if not history else ""
+            form = f'''<form method="post" action="/documents" class="panel" id="ask">{token_field}
+            {_textarea('Your question' if not history else 'Ask another question','q',q if error else '',3)}<div><button data-busy="Looking it up…">Send</button></div></form>'''
+            clear = f'''<form method="post" action="/documents">{token_field}<input type="hidden" name="clear" value="1"><button class="secondary">Clear chat</button></form>''' if history else ""
+            self._render("Ask BITSbuddy", f'<h1>Ask BITSbuddy</h1>{empty}{"".join(conversation)}{error_html}{form}{clear}', session)
 
         def _source_page(self, session: dict, document_id: str, query: dict[str, list[str]]) -> None:
             if "/file" in document_id:
@@ -1299,12 +1429,12 @@ def make_workbench_handler(
                 try:
                     resolved = Path(path).resolve(strict=True)
                     resolved.relative_to(source_root)
-                    file_link = f'<a href="/sources/{_esc(document_id)}/file">Open indexed source file</a>' if resolved.is_file() else ""
+                    file_link = f'<a href="/sources/{_esc(document_id)}/file">Open the original file</a>' if resolved.is_file() else ""
                     if file_link:
                         sources.append(file_link)
                 except (OSError, ValueError):
                     continue
-            body = f'<h1>{_esc(doc.get("primary_file_name"))}</h1><p class="muted">{_esc(doc.get("document_type"))} · {_esc(label)} · section {_esc(unit.get("section") if unit else "not indexed")}</p><article class="panel"><pre>{text}</pre></article><p>{" · ".join(sources)}</p>'
+            body = f'<h1>{_esc(_source_name(doc.get("primary_file_name")))}</h1><p class="muted">{_esc(label)}. This is the text as it was read from the file, so tables may look uneven.</p><pre class="wrapped">{text}</pre><p>{" · ".join(sources)}</p>'
             self._render("Cited source", body, session)
 
         def _source_file(self, document_id: str) -> None:

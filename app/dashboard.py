@@ -22,19 +22,7 @@ from recommender.services.academic_agent import AcademicAgent
 from recommender.services.document_chat_agent import DocumentChatAgent
 from recommender.services.groq_client import GroqClient
 from recommender.storage.profiles import ProfileRepository  
-
-
-CSS = """
-:root{color-scheme:light;font-family:Inter,ui-sans-serif,system-ui,sans-serif;color:#19212a;background:#f4f6f8}
-*{box-sizing:border-box}body{margin:0}.shell{max-width:1100px;margin:auto;padding:34px 22px 60px}
-h1{font-size:clamp(2rem,5vw,3.5rem);letter-spacing:-.05em;margin:.2rem 0}.lede{color:#52606d;max-width:720px;line-height:1.6}
-.banner{background:#fff0c2;border:1px solid #e8bf49;padding:12px 16px;border-radius:12px;margin:20px 0;font-weight:650}
-.grid{display:grid;grid-template-columns:minmax(270px,.8fr) minmax(0,1.4fr);gap:20px}@media(max-width:760px){.grid{grid-template-columns:1fr}}
-.panel,.card{background:white;border:1px solid #dce2e8;border-radius:16px;padding:20px;box-shadow:0 8px 30px #1b30430a}.panel h2,.card h3{margin-top:0}
-label{display:block;font-size:.8rem;font-weight:750;margin:14px 0 5px;color:#52606d}input,textarea{width:100%;border:1px solid #b8c2cc;border-radius:9px;padding:10px;font:inherit}textarea{min-height:105px;resize:vertical}
-button{margin-top:16px;width:100%;padding:12px;border:0;border-radius:10px;background:#0d6b58;color:white;font-weight:750;cursor:pointer}.card{margin:12px 0}.meta{font-size:.85rem;color:#687784}.pill{display:inline-block;background:#e6f6f2;color:#075e4c;border-radius:99px;padding:4px 9px;font-size:.75rem;font-weight:750;margin:0 5px 5px 0}.error{color:#9d2a1e;background:#fff0ee;padding:12px;border-radius:9px}.empty{padding:28px;border:1px dashed #9cabb8;border-radius:14px;color:#52606d}.progress{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.progress div{background:#f1f5f7;padding:10px;border-radius:9px;font-size:.83rem}@media(max-width:560px){.progress{grid-template-columns:repeat(2,1fr)}}
-details{margin-top:10px}.sources{font-size:.78rem;color:#52606d}code{background:#eef2f5;padding:2px 5px;border-radius:4px}
-"""
+from app.style import CSS, FONT_FILE, FONT_PATH  
 
 
 def _load_local_environment(path: Path) -> None:
@@ -51,8 +39,8 @@ def _load_local_environment(path: Path) -> None:
 
 
 def page(content: str, synthetic: bool = False) -> bytes:
-    banner = '<div class="banner">Synthetic demo — all courses, rules, and evidence below are fictional.</div>' if synthetic else ""
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>BITSbuddy</title><style>{CSS}</style></head><body><main class="shell"><div class="meta">BITSBUDDY</div><h1>Choose with the rules in view.</h1><p class="lede">Academic eligibility is resolved before course preferences. Unknown facts stay visible instead of becoming recommendations.</p>{banner}{content}</main></body></html>""".encode()
+    banner = '<div class="banner">Demo data. Every course, rule and source below is made up.</div>' if synthetic else ""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BITSbuddy</title><style>{CSS}</style></head><body><header class="top"><div class="wrap"><a class="home" href="/">BITSbuddy</a></div></header><main><div class="wrap"><h1>Choose with the rules in view.</h1><p class="lede">Your degree rules are checked first, then your interests. Anything the documents do not say is shown as unknown.</p>{banner}{content}</div></main></body></html>""".encode()
 
 
 def form(values: dict[str, str]) -> str:
@@ -159,9 +147,9 @@ def make_handler(snapshot, profiles: ProfileRepository, corpus_path: Path):
     }
 
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, body: bytes, status: int = 200) -> None:
+        def _send(self, body: bytes, status: int = 200, content_type: str = "text/html; charset=utf-8") -> None:
             self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -169,6 +157,9 @@ def make_handler(snapshot, profiles: ProfileRepository, corpus_path: Path):
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             query_values = parse_qs(parsed.query)
+            if parsed.path == FONT_PATH:
+                self._send(FONT_FILE.read_bytes(), content_type="font/woff2")
+                return
             if parsed.path == "/documents":
                 query = query_values.get("q", [""])[0].strip()
                 self._send(page(render_document_chat(document_chat_agent, query), snapshot.synthetic))
